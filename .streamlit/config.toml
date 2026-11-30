@@ -1,6 +1,5 @@
-﻿[server]
+[server]
 headless = true
-port = 8503
-enableCORS = false
+
 [browser]
-show_msg_on_open = false
+gatherUsageStats = false
