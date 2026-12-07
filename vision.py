@@ -40,6 +40,7 @@ MAX_DIM_CM = 150.0           # 이보다 큰 치수는 비현실적으로 보고
 MAX_CANVAS_PX = 3000         # 평면 보정 결과 이미지의 최대 한 변 픽셀 수.
 MIN_OBJECT_CM2 = 4.0         # 이보다 작은 윤곽은 물체로 보지 않습니다.
 MAX_OBJECT_AREA_RATIO = 0.8  # 보정 이미지의 이 비율보다 큰 윤곽은 배경으로 봅니다.
+TAP_GROW = 0.25  # 탭 모드에서 한 번에 넓혀 볼 범위(물건 크기 대비 비율)
 
 # 기준 물체
 DEFAULT_MARKER_CM = 6.0      # markers/aruco_id7_6cm_A4.pdf를 100%로 인쇄했을 때 마커 한 변 길이
@@ -600,6 +601,7 @@ class ObjectSegmenter:
         roi_poly: Optional[np.ndarray] = None,
         rounds: int = 3,
         ref_inside: bool = False,
+        box_poly: Optional[np.ndarray] = None,
     ) -> Optional[ObjectBlob]:
         """seed_xy(캔버스 좌표)를 '확실한 물건'으로 두고 GrabCut으로 물건 영역을 찾습니다.
 
@@ -607,6 +609,8 @@ class ObjectSegmenter:
         2차 이후: 1차 결과를 '아마 물건'으로, 그 주변 사각형만 후보로 두고 다시 계산해
                   무늬가 많은 물건(바코드, 로고)도 한 덩어리로 잡히게 합니다.
         ref_inside=True: 기준 카드/마커가 물건 앞면에 붙어 있는 경우. 기준 영역을 '확실한 물건'으로 둡니다.
+        box_poly: 사용자가 물건을 네모로 감싼 영역(캔버스 좌표). 주면 네모 밖은 '확실한 배경',
+                  안은 '아마 물건'으로 두는 GrabCut 원래 방식으로 계산합니다(투명·여러 색 물건에 강함).
         """
         ch, cw = canvas_bgr.shape[:2]
         scale = min(1.0, self.GRABCUT_MAX_SIDE / max(ch, cw))
@@ -626,6 +630,12 @@ class ObjectSegmenter:
         if roi_poly is not None:
             roi = np.zeros((h, w), np.uint8)
             cv2.fillPoly(roi, [np.round(roi_poly * scale).astype(np.int32)], 255)
+        box = None
+        if box_poly is not None:
+            box = np.zeros((h, w), np.uint8)
+            cv2.fillPoly(box, [np.round(np.asarray(box_poly) * scale).astype(np.int32)], 255)
+            if cv2.countNonZero(box) < 25:
+                box = None
 
         seed_r = max(2, int(0.5 * ppc))
 
@@ -634,6 +644,8 @@ class ObjectSegmenter:
             mask[ref > 0] = cv2.GC_FGD if ref_inside else cv2.GC_BGD
             if roi is not None:
                 mask[roi == 0] = cv2.GC_BGD
+            if box is not None:
+                mask[box == 0] = cv2.GC_BGD
             bgd = np.zeros((1, 65), np.float64)
             fgd = np.zeros((1, 65), np.float64)
             try:
@@ -645,10 +657,14 @@ class ObjectSegmenter:
                 fg[ref > 0] = 255
             fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
             fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-            _, lab = cv2.connectedComponents(fg)
-            if lab[sy, sx] == 0:
+            n_lab, lab, stats, _ = cv2.connectedComponentsWithStats(fg)
+            if lab[sy, sx] != 0:
+                pick = lab[sy, sx]
+            elif box is not None and n_lab > 1:
+                pick = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))  # 네모 안 가장 큰 덩어리
+            else:
                 return None
-            comp = (lab == lab[sy, sx]).astype(np.uint8) * 255
+            comp = (lab == pick).astype(np.uint8) * 255
             # 구멍 채우기
             cs, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             comp = np.zeros_like(comp)
@@ -663,13 +679,19 @@ class ObjectSegmenter:
                 cv2.drawContours(comp, [max(inside or cs2, key=cv2.contourArea)], -1, 255, cv2.FILLED)
             return comp
 
-        comp = run(np.full((h, w), cv2.GC_PR_BGD, np.uint8))
+        if box is not None:
+            init = np.full((h, w), cv2.GC_BGD, np.uint8)
+            init[box > 0] = cv2.GC_PR_FGD
+            comp = run(init)
+            rounds = 0
+        else:
+            comp = run(np.full((h, w), cv2.GC_PR_BGD, np.uint8))
         if comp is None:
             return None
         area = float(cv2.countNonZero(comp))
         for _ in range(rounds):
             x, y, bw, bh = cv2.boundingRect(comp)
-            m = int(0.25 * max(bw, bh) + ppc)
+            m = int(TAP_GROW * max(bw, bh) + ppc)
             mask = np.full((h, w), cv2.GC_BGD, np.uint8)
             mask[max(0, y - m):min(h, y + bh + m), max(0, x - m):min(w, x + bw + m)] = cv2.GC_PR_BGD
             mask[comp > 0] = cv2.GC_PR_FGD
@@ -701,7 +723,7 @@ class ObjectSegmenter:
             touches_border=bool(touches),
         )
 
-        if ref_inside:
+        if ref_inside or box is not None:
             return gc_blob
         # 보완: 무늬가 많은 물건은 GrabCut이 일부만 잡을 수 있습니다.
         # 탭한 점을 포함하고, GrabCut 결과를 거의 다 덮으며, 너무 크지 않은 Otsu 윤곽이 있으면 그것을 씁니다.
@@ -746,11 +768,12 @@ class ObjectMeasurer:
         reference: str = REF_MARKER,
         card_roi: Optional[Tuple[float, float, float, float]] = None,
         seed: Optional[Tuple[float, float]] = None,
+        box: Optional[Tuple[float, float, float, float]] = None,
     ) -> PhotoMeasurement:
         """상면 사진에서 가로(긴 변)와 깊이(짧은 변)를 측정합니다.
         reference="card"이면 마커 대신 체크카드를 기준으로 씁니다(marker_cm 무시).
         seed=(x, y)는 사용자가 물건을 탭한 위치(사진 기준 0~1 비율)이며, 주면 GrabCut으로 분할합니다."""
-        return self._measure(image_bgr, marker_cm, marker_id, roi, "top", reference, card_roi, seed)
+        return self._measure(image_bgr, marker_cm, marker_id, roi, "top", reference, card_roi, seed, box)
 
     def measure_side(
         self,
@@ -762,13 +785,14 @@ class ObjectMeasurer:
         card_roi: Optional[Tuple[float, float, float, float]] = None,
         seed: Optional[Tuple[float, float]] = None,
         ref_on_object: bool = False,
+        box: Optional[Tuple[float, float, float, float]] = None,
     ) -> PhotoMeasurement:
         """측면 사진에서 높이를 측정합니다.
         ref_on_object=False: 기준(마커/카드)을 물건 옆에 똑바로 세워 찍은 사진.
         ref_on_object=True : 기준을 물건 앞면에 평평하게 대고 정면에서 찍은 사진(추천, 더 정확).
                              이때는 탭하지 않아도 기준 위치에서 물건을 찾아 갑니다."""
         return self._measure(image_bgr, marker_cm, marker_id, roi, "side_face" if ref_on_object else "side",
-                             reference, card_roi, seed)
+                             reference, card_roi, seed, box)
 
     def _find_reference(self, image_bgr, marker_cm, marker_id, reference, card_roi, warnings):
         """기준 물체를 찾아 (검출 결과, 긴 변 cm, 짧은 변 cm) 또는 실패 결과를 돌려줍니다."""
@@ -787,13 +811,14 @@ class ObjectMeasurer:
                  roi: Optional[Tuple[float, float, float, float]], view: str,
                  reference: str = REF_MARKER,
                  card_roi: Optional[Tuple[float, float, float, float]] = None,
-                 seed: Optional[Tuple[float, float]] = None) -> PhotoMeasurement:
+                 seed: Optional[Tuple[float, float]] = None,
+                 box: Optional[Tuple[float, float, float, float]] = None) -> PhotoMeasurement:
         warnings: List[str] = []
         found = self._find_reference(image_bgr, marker_cm, marker_id, reference, card_roi, warnings)
         if isinstance(found, PhotoMeasurement):
             return found
         marker, ref_w_cm, ref_h_cm = found
-        return self._measure_with(image_bgr, marker, ref_w_cm, ref_h_cm, roi, view, reference, warnings, seed)
+        return self._measure_with(image_bgr, marker, ref_w_cm, ref_h_cm, roi, view, reference, warnings, seed, box)
 
     def _find_marker(self, image_bgr, marker_cm, marker_id, warnings):
         all_markers = self.detector.detect(image_bgr)
@@ -810,7 +835,7 @@ class ObjectMeasurer:
             warnings.append("마커가 여러 개 보여 가장 큰 마커를 기준으로 사용했습니다.")
         return marker, marker_cm, marker_cm
 
-    def _measure_with(self, image_bgr, marker, ref_w_cm, ref_h_cm, roi, view, reference, warnings, seed=None):
+    def _measure_with(self, image_bgr, marker, ref_w_cm, ref_h_cm, roi, view, reference, warnings, seed=None, box=None):
         ref_name = "카드" if reference == REF_CARD else "마커"
         if marker.side_px < MIN_MARKER_PX:
             return PhotoMeasurement.failed(
@@ -828,6 +853,14 @@ class ObjectMeasurer:
         blob = None
         used_seed = False
         face = view == "side_face"
+        box_poly = None
+        if box is not None:
+            ih, iw = image_bgr.shape[:2]
+            bx0, by0, bx1, by1 = box
+            corners = np.array([[bx0 * iw, by0 * ih], [bx1 * iw, by0 * ih], [bx1 * iw, by1 * ih], [bx0 * iw, by1 * ih]], np.float64)
+            box_poly = rectifier.map_points(corners)
+            if seed is None and not face:
+                seed = ((bx0 + bx1) / 2, (by0 + by1) / 2)
         if face:
             # 기준이 물건 앞면에 붙어 있으므로, 탭이 없으면 기준 중심을 물건 위치로 씁니다.
             ih, iw = image_bgr.shape[:2]
@@ -837,7 +870,7 @@ class ObjectMeasurer:
                 seed_canvas = rectifier.marker_poly_canvas.mean(axis=0)
             blob = self.segmenter.segment_seed(canvas, rectifier.px_per_cm, rectifier.marker_poly_canvas,
                                                (float(seed_canvas[0]), float(seed_canvas[1])), roi_poly,
-                                               ref_inside=True)
+                                               ref_inside=True, box_poly=box_poly)
             used_seed = blob is not None
             if blob is None:
                 return PhotoMeasurement.failed(
@@ -849,7 +882,8 @@ class ObjectMeasurer:
             ih, iw = image_bgr.shape[:2]
             seed_canvas = rectifier.map_points(np.array([[seed[0] * iw, seed[1] * ih]], np.float64))[0]
             blob = self.segmenter.segment_seed(canvas, rectifier.px_per_cm, rectifier.marker_poly_canvas,
-                                               (float(seed_canvas[0]), float(seed_canvas[1])), roi_poly)
+                                               (float(seed_canvas[0]), float(seed_canvas[1])), roi_poly,
+                                               box_poly=box_poly)
             if blob is None:
                 warnings.append("탭한 위치에서 물건을 찾지 못해 자동 인식으로 측정했습니다. "
                                 f"{ref_name}가 아닌 물건 위를 눌렀는지 확인하세요.")
@@ -925,6 +959,8 @@ class ObjectMeasurer:
             warnings.append("체크카드 기준 측정입니다. 더 정확하게 재려면 ArUco 마커 모드를 사용하세요.")
         confidence = round(marker_conf * quality * blob_conf * ref_conf, 2)
         preview = self._preview(canvas, marker, rectifier, blob)
+        if box_poly is not None:
+            cv2.polylines(preview, [np.round(box_poly).astype(np.int32)], True, (255, 200, 0), max(2, int(0.08 * ppc)))
         if used_seed:
             sc = tuple(int(v) for v in seed_canvas)
             cv2.circle(preview, sc, max(6, int(0.3 * ppc)), (0, 255, 255), -1)

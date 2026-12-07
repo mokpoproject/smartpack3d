@@ -88,10 +88,11 @@ def next_id() -> int:
 class PhotoInput:
     """사진 한 장에 대한 입력 묶음: 사진, 물건 탭 위치, (가이드 카메라의) 기준 칸 위치."""
 
-    def __init__(self, data: Optional[bytes] = None, seed=None, ref_roi=None) -> None:
+    def __init__(self, data: Optional[bytes] = None, seed=None, ref_roi=None, box=None) -> None:
         self.data = data
         self.seed = seed
         self.ref_roi = ref_roi
+        self.box = box
 
 
 def photo_input(label: str, key: str, reference: str, layout: str = "beside") -> PhotoInput:
@@ -102,7 +103,7 @@ def photo_input(label: str, key: str, reference: str, layout: str = "beside") ->
     if how == PHOTO_GUIDE:
         st.caption("휴대폰은 https 주소(배포된 앱)에서만 카메라가 켜집니다. PC는 localhost에서 바로 됩니다.")
         shot = guide_camera(reference, key=f"{key}_guide_{layout}", layout=layout)
-        return PhotoInput(shot.image_bytes, shot.seed, shot.ref_roi if reference == REF_CARD else None)
+        return PhotoInput(shot.image_bytes, shot.seed, shot.ref_roi if reference == REF_CARD else None, shot.box)
 
     if how == PHOTO_BASIC:
         cam = st.camera_input(label, key=f"{key}_camera", label_visibility="collapsed")
@@ -118,13 +119,14 @@ def photo_input(label: str, key: str, reference: str, layout: str = "beside") ->
         tap_default, tap_label = False, "👆 물건을 탭해서 지정 (선택 - 안 하면 카드 위치에서 물건을 찾음)"
     else:
         tap_default, tap_label = True, "👆 물건을 탭해서 지정 (추천)"
-    seed = None
+    seed = box = None
     if st.toggle(tap_label, value=tap_default, key=f"{key}_tap_on",
-                 help="사진에서 물건을 한 번 누르면 그 점을 기준으로 물건만 오려냅니다(OpenCV GrabCut)."):
-        seed = tap_image(data, key=f"{key}_tap_{hash(data) & 0xFFFFFFFF:x}")
-        if seed is None:
-            st.caption("아직 탭하지 않았습니다. 탭하지 않으면 자동 인식으로 측정합니다.")
-    return PhotoInput(data, seed)
+                 help="한 번 누르면 그 점을 기준으로, 끌어서 네모로 감싸면 그 안에서 물건만 오려냅니다(OpenCV GrabCut). "
+                      "투명하거나 색이 여러 개인 물건(예: 펌프 달린 로션)은 네모로 감싸는 게 정확합니다."):
+        seed, box = tap_image(data, key=f"{key}_tap_{hash(data) & 0xFFFFFFFF:x}")
+        if seed is None and box is None:
+            st.caption("아직 지정하지 않았습니다. 지정하지 않으면 자동 인식으로 측정합니다.")
+    return PhotoInput(data, seed, box=box)
 
 
 def roi_input(key: str, label: str) -> Optional[Tuple[float, float, float, float]]:
@@ -138,7 +140,7 @@ def roi_input(key: str, label: str) -> Optional[Tuple[float, float, float, float
 
 
 def measure_photo(measurer: ObjectMeasurer, data: bytes, marker_cm: float, view: str, reference: str,
-                  card_roi=None, seed=None, ref_on_object: bool = False
+                  card_roi=None, seed=None, ref_on_object: bool = False, box=None
                   ) -> Tuple[PhotoMeasurement, Optional[np.ndarray]]:
     """사진 bytes를 디코딩해 측정합니다. 디코딩 오류도 실패 결과로 바꿉니다."""
     try:
@@ -146,9 +148,9 @@ def measure_photo(measurer: ObjectMeasurer, data: bytes, marker_cm: float, view:
     except ValueError as e:
         return PhotoMeasurement.failed(str(e), reference=reference), None
     if view == "top":
-        return measurer.measure_top(img, marker_cm, reference=reference, card_roi=card_roi, seed=seed), img
+        return measurer.measure_top(img, marker_cm, reference=reference, card_roi=card_roi, seed=seed, box=box), img
     return measurer.measure_side(img, marker_cm, reference=reference, card_roi=card_roi, seed=seed,
-                                 ref_on_object=ref_on_object), img
+                                 ref_on_object=ref_on_object, box=box), img
 
 
 def run_estimation(name: str, marker_cm: float, dict_name: str, reference: str,
@@ -157,11 +159,12 @@ def run_estimation(name: str, marker_cm: float, dict_name: str, reference: str,
     """사진 측정 -> 결과 통합 -> LLM 보조 판정. 결과는 세션에 저장합니다."""
     measurer = get_measurer(dict_name)
     top, top_img = measure_photo(measurer, top_in.data, marker_cm, "top", reference,
-                                 card_roi_top or top_in.ref_roi, top_in.seed)
+                                 card_roi_top or top_in.ref_roi, top_in.seed, box=top_in.box)
     side = None
     if side_in.data is not None:
         side, _ = measure_photo(measurer, side_in.data, marker_cm, "side", reference,
-                                card_roi_side or side_in.ref_roi, side_in.seed, ref_on_object=side_face)
+                                card_roi_side or side_in.ref_roi, side_in.seed, ref_on_object=side_face,
+                                box=side_in.box)
     est = SizeEstimator().combine(top, side)
     # LLM은 카테고리/주의/방향 힌트만 판정합니다. 치수는 사용하지 않습니다.
     jpeg = cv2.imencode(".jpg", top_img)[1].tobytes() if top_img is not None else None
@@ -220,7 +223,8 @@ def show_estimate_result() -> None:
         if m is not None and m.preview_bgr is not None:
             st.image(cv2.cvtColor(m.preview_bgr, cv2.COLOR_BGR2RGB), caption=lbl, width="stretch")
     if top is not None and top.preview_bgr is not None:
-        st.caption("초록: 기준(카드·마커) / 빨강: 물건 윤곽 / 노란 점: 탭한 위치. 윤곽이 이상하면 물건을 다시 탭해 보세요.")
+        st.caption("초록: 기준(카드·마커) / 빨강: 물건 윤곽 / 노란 점·하늘색 네모: 지정한 위치. "
+                   "윤곽이 물건 일부만 잡히거나 배경으로 번지면, 물건 전체를 손가락으로 끌어 네모로 감싸 보세요.")
 
     if advice.available:
         fragile_txt = "예" if advice.fragile else ("아니오" if advice.fragile is False else "-")

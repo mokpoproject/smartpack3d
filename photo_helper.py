@@ -32,6 +32,7 @@ class GuideShot:
     image_bytes: Optional[bytes]
     seed: Optional[Norm2]
     ref_roi: Optional[Norm4]
+    box: Optional[Norm4] = None
 
 
 def _norm(v, n: int):
@@ -59,7 +60,8 @@ def guide_camera(reference: str, key: str, layout: str = "beside") -> GuideShot:
     v = _component(mode="camera", reference=reference, layout=layout, key=key, default=None)
     if not isinstance(v, dict):
         return GuideShot(None, None, None)
-    return GuideShot(_decode_data_url(v.get("image")), _norm(v.get("seed"), 2), _norm(v.get("ref_roi"), 4))
+    return GuideShot(_decode_data_url(v.get("image")), _norm(v.get("seed"), 2), _norm(v.get("ref_roi"), 4),
+                     _norm(v.get("box"), 4))
 
 
 def preview_data_url(data: bytes, max_side: int = 960) -> Optional[str]:
@@ -78,12 +80,12 @@ def preview_data_url(data: bytes, max_side: int = 960) -> Optional[str]:
     return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
 
 
-def tap_image(data: bytes, key: str) -> Optional[Norm2]:
-    """올린 사진을 보여 주고, 사용자가 탭한 위치(0~1 비율)를 돌려줍니다. 아직 안 눌렀으면 None."""
+def tap_image(data: bytes, key: str) -> Tuple[Optional[Norm2], Optional[Norm4]]:
+    """올린 사진을 보여 주고 (탭한 점, 끌어서 감싼 네모)를 0~1 비율로 돌려줍니다. 안 했으면 None."""
     url = preview_data_url(data)
     if url is None:
-        return None
+        return None, None
     v = _component(mode="tap", image=url, key=key, default=None)
     if not isinstance(v, dict):
-        return None
-    return _norm(v.get("seed"), 2)
+        return None, None
+    return _norm(v.get("seed"), 2), _norm(v.get("box"), 4)

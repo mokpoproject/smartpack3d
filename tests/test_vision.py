@@ -128,3 +128,33 @@ def test_face_mode_height_card_vertical_tilted():
 def test_face_mode_low_object_card_near_edge():
     r = ObjectMeasurer().measure_side(_face_scene(16, 6), reference=REF_CARD, ref_on_object=True)
     assert abs(_height(r) - 6) <= 0.4
+
+
+def _lotion_scene():
+    """빨간 몸통 + 흰 펌프(여러 색), 무늬 배경: 점 하나로는 몸통 일부만 잡히는 물건."""
+    rng = np.random.default_rng(0)
+    img = np.full((H, W, 3), (70, 70, 75), np.uint8)
+    for i in range(0, W, 60):
+        img[:, i:i + 3] = (95, 95, 100)
+    for j in range(0, H, 60):
+        img[j:j + 3, :] = (95, 95, 100)
+    img = (img.astype(int) + rng.integers(-12, 12, img.shape)).clip(0, 255).astype(np.uint8)
+    _card(img, 200, 600, color=(235, 225, 215))
+    x0, y0, bw, bh = 900, 700, int(7 * PX), int(18 * PX)
+    cv2.rectangle(img, (x0, y0), (x0 + bw, y0 + bh), (40, 30, 200), -1)
+    cv2.rectangle(img, (x0 + 2 * PX, y0 - 2 * PX), (x0 + 5 * PX, y0), (240, 240, 240), -1)   # 목
+    cv2.rectangle(img, (x0 + 3 * PX, y0 - 5 * PX), (x0 + 4 * PX, y0 - 2 * PX), (245, 245, 245), -1)  # 펌프 대
+    cv2.rectangle(img, (x0, y0 - 6 * PX), (x0 + 5 * PX, y0 - 5 * PX), (245, 245, 245), -1)  # 펌프 머리
+    cv2.rectangle(img, (x0 + 5, y0 + 3 * PX), (x0 + bw - 5, y0 + 11 * PX), (60, 50, 230), -1)  # 라벨
+    for k in range(12):
+        cv2.putText(img, "SIGNATURE LOTION", (x0 + 15, y0 + int(3.5 * PX) + k * int(0.6 * PX)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+    return img, (x0, y0, bw, bh)
+
+
+def test_box_grabcut_multicolor_object():
+    img, (x0, y0, bw, bh) = _lotion_scene()
+    box = ((x0 - 1.0 * PX) / W, (y0 - 6.8 * PX) / H, (x0 + bw + 0.8 * PX) / W, (y0 + bh + 0.8 * PX) / H)
+    r = ObjectMeasurer().measure_top(img, reference=REF_CARD, box=box)
+    assert r.ok, r.error
+    assert abs(r.dims_cm["width"] - 24.0) <= 0.6 and abs(r.dims_cm["depth"] - 7.0) <= 0.5
