@@ -28,6 +28,7 @@ from llm_service import ItemAdvice, ItemAdvisor, create_advisor
 from packing import COLORS, ORIENT_FREE, ORIENT_OPTIONS, ORIENT_UPRIGHT, Item, pack_items, volume
 from photo_helper import guide_camera, tap_image
 from plot3d import make_figure
+import vision
 from vision import (
     ARUCO_DICTS, CARD_H_CM, CARD_W_CM, DEFAULT_MARKER_CM, REF_CARD, REF_MARKER,
     ItemEstimate, MarkerDetector, ObjectMeasurer, PhotoMeasurement, SizeEstimator, decode_image,
@@ -69,8 +70,13 @@ for k, v in FORM_DEFAULTS.items():
 
 
 @st.cache_resource
-def get_measurer(dict_name: str) -> ObjectMeasurer:
+def _cached_measurer(dict_name: str, code_version: float) -> ObjectMeasurer:
     return ObjectMeasurer(detector=MarkerDetector(ARUCO_DICTS[dict_name]))
+
+
+def get_measurer(dict_name: str) -> ObjectMeasurer:
+    # vision.py가 바뀌면(배포 업데이트) 예전 객체를 재사용하지 않도록 파일 수정 시각을 캐시 키에 넣습니다.
+    return _cached_measurer(dict_name, os.path.getmtime(vision.__file__))
 
 
 @st.cache_resource
